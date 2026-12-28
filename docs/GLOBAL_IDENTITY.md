@@ -40,3 +40,12 @@ separate data.
 - Appearance matching depends on clothing.
 - Matches are estimates and need human confirmation.
 - Usage terms of the MSMT17-trained OSNet weights are not cleared.
+
+## Silhouettes
+
+`--silhouettes` swaps the detector for Mask R-CNN R50 FPN v2 and the dashboard
+highlights each person's outline. On the same labelled boxes, matching was about
+the same as with box detection, so this is a display improvement.
+
+`--mask-crops` (hide the background before matching) is experimental and off by
+default: it lowered cross-camera precision and recall on this clip.
