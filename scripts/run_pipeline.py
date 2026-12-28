@@ -11,9 +11,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 import cv2
 import numpy as np
+from silhouettes import SilhouetteDetector, cut_out, mask_for, polygons
 
 from crosscam.appearance import hsv_histogram
 from crosscam.identity import group_identities, pairwise_scores, seen_together
@@ -31,6 +33,8 @@ CREATE TABLE IF NOT EXISTS tracklets(
 CREATE TABLE IF NOT EXISTS observations(
   run_id INTEGER REFERENCES runs(id), tracklet_id TEXT, time REAL,
   x1 INTEGER, y1 INTEGER, x2 INTEGER, y2 INTEGER, embedding BLOB);
+CREATE TABLE IF NOT EXISTS silhouettes(
+  run_id INTEGER REFERENCES runs(id), tracklet_id TEXT, time REAL, polygons TEXT);
 """
 
 
@@ -78,12 +82,12 @@ def accurate_detector(device: str, size: int, confidence: float):
     return detector
 
 
-def process_video(path, detector, describe, sample_fps, offset):
+def process_video(path, detector, describe, sample_fps, offset, mask_crops=False):
     """Return per-tracklet features, times and crops, plus boxes by frame."""
     camera = camera_name(path)
     tracker = IoUTracker(iou_threshold=0.30, max_missed_seconds=10 / sample_fps)
     sampler = FrameSampler(sample_fps)
-    found = defaultdict(lambda: {"features": [], "times": [], "crops": [], "boxes": []})
+    found = defaultdict(lambda: {"features": [], "times": [], "crops": [], "boxes": [], "outlines": []})
     boxes = {}
     for packet in VideoSource(path, camera).frames():
         if not sampler.should_sample(packet):
@@ -98,11 +102,15 @@ def process_video(path, detector, describe, sample_fps, offset):
             if crop.size == 0:
                 continue
             key = f"{camera}:{person.track_id}"
+            mask = mask_for(getattr(detector, "masks", []), (x1, y1, x2, y2))
+            if mask_crops and mask is not None:
+                crop = cut_out(crop, mask)
             feature = describe(crop)
             if not feature:
                 continue
             found[key]["features"].append(feature)
             found[key]["boxes"].append((x1, y1, x2, y2))
+            found[key]["outlines"].append([] if mask is None else polygons(mask, x1, y1))
             found[key]["times"].append(packet.timestamp_seconds + offset)
             found[key]["crops"].append(cv2.resize(crop, (64, 128)))
             boxes[packet.frame_index].append((key, (x1, y1, x2, y2)))
@@ -142,8 +150,12 @@ def run(args, detector=None, describe=None) -> Path:
                     if p.suffix.lower() in {".avi", ".mp4", ".mov", ".mkv"})
     if not videos:
         raise SystemExit(f"No videos in {args.videos}")
+    if args.mask_crops and not args.silhouettes:
+        raise SystemExit("--mask-crops needs --silhouettes")
     if detector is None:
-        if args.detector == "accurate":
+        if args.silhouettes:
+            detector = SilhouetteDetector(args.device, args.detector_size, args.confidence)
+        elif args.detector == "accurate":
             detector = accurate_detector(args.device, args.detector_size, args.confidence)
         else:
             from crosscam.detection import PersonDetector
@@ -155,14 +167,17 @@ def run(args, detector=None, describe=None) -> Path:
             describe = osnet_describer(args.checkpoint, args.device)
         else:
             describe = hsv_histogram
-    out = args.output / args.model
+    folder = args.model + ("-outline" if args.silhouettes else "") + (
+        "-cutout" if args.mask_crops else "")
+    out = args.output / folder
     (out / "crops").mkdir(parents=True, exist_ok=True)
     origin = min(start_seconds(p) for p in videos)
     tracklets, counts, all_boxes, observed = [], {}, {}, {}
     for path in videos:
         offset = start_seconds(path) - origin
         print(f"{camera_name(path)}: processing (offset {offset}s)")
-        found, all_boxes[path] = process_video(path, detector, describe, args.sample_fps, offset)
+        found, all_boxes[path] = process_video(
+            path, detector, describe, args.sample_fps, offset, args.mask_crops)
         for key, data in sorted(found.items()):
             if len(data["features"]) < args.min_observations:
                 continue
@@ -183,7 +198,7 @@ def run(args, detector=None, describe=None) -> Path:
     db = sqlite3.connect(args.output / "crosscam.sqlite")
     with db:
         db.executescript(SCHEMA)
-        settings = {"model": args.model, "threshold": threshold, "sample_fps": args.sample_fps,
+        settings = {"folder": folder, "model": args.model, "threshold": threshold, "sample_fps": args.sample_fps,
                     "min_observations": args.min_observations, "detector": args.detector,
                     "detector_size": args.detector_size, "confidence": args.confidence,
                     "videos": [p.name for p in videos]}
@@ -199,6 +214,10 @@ def run(args, detector=None, describe=None) -> Path:
             for key, data in observed.items()
             for time, box, feature in zip(
                 data["times"], data["boxes"], data["features"], strict=True)])
+        db.executemany("INSERT INTO silhouettes VALUES(?,?,?,?)", [
+            (run_id, key, time, json.dumps(outline))
+            for key, data in observed.items()
+            for time, outline in zip(data["times"], data["outlines"], strict=True) if outline])
     db.close()
 
     with (out / "labels.csv").open("w", newline="", encoding="utf-8") as stream:
@@ -218,13 +237,43 @@ def run(args, detector=None, describe=None) -> Path:
     return out
 
 
+def overlap(a, b) -> float:
+    width = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    height = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    both = width * height
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - both
+    return both / union if union > 0 else 0.0
+
+
+def carry_labels(db, reference_run: int, truth: dict, sightings: dict) -> dict:
+    """Give a new run's tracks the labels of overlapping boxes in the labelled run."""
+    known = defaultdict(list)
+    for key, time, *box in db.execute(
+            "SELECT tracklet_id, time, x1, y1, x2, y2 FROM observations WHERE run_id=?",
+            (reference_run,)):
+        if key in truth:
+            known[key.split(":")[0], round(time, 1)].append((box, truth[key]))
+    carried = {}
+    for key, frames in sightings.items():
+        votes = defaultdict(int)
+        for time, box in frames.items():
+            near = known[key.split(":")[0], round(time, 1)]
+            best = max(near, key=lambda item: overlap(box, item[0]), default=None)
+            if best and overlap(box, best[0]) >= 0.5:
+                votes[best[1]] += 1
+        if votes and max(votes.values()) * 2 > len(frames):
+            carried[key] = max(votes, key=votes.get)
+    return carried
+
+
 def score(args) -> list[tuple[float, dict]]:
     with args.labels.open(encoding="utf-8-sig", newline="") as stream:
         truth = {r["tracklet_id"]: r["person"].strip().upper()
                  for r in csv.DictReader(stream) if r["person"].strip()}
     db = sqlite3.connect(args.output / "crosscam.sqlite")
     runs = db.execute("SELECT id, settings FROM runs ORDER BY id DESC").fetchall()
-    match = next(((i, s) for i, s in runs if json.loads(s)["model"] == args.model), None)
+    match = next(((i, s) for i, s in runs if json.loads(s)["model"] == args.model
+                  and args.run_id in (None, i)), None)
     if match is None:
         raise SystemExit(f"No saved {args.model} run")
     rows = db.execute("SELECT tracklet_id, camera, start, end, embedding, identity "
@@ -236,6 +285,9 @@ def score(args) -> list[tuple[float, dict]]:
                 (match[0],)):
             sightings[key][time] = box
     conflicts = seen_together(sightings) if sightings else None
+    if args.reference_run is not None:
+        truth = carry_labels(db, args.reference_run, truth, sightings)
+    print(f"Scoring run {match[0]} with {len(truth)} labelled tracks")
     db.close()
     tracklets = [Tracklet(r[0], r[1], r[2], r[3], json.loads(r[4])) for r in rows]
     saved = json.loads(match[1])["threshold"]
@@ -258,6 +310,10 @@ def parse_args(argv=None):
     parser.add_argument("--model", choices=("hsv", "osnet"), default="hsv")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--labels", type=Path)
+    parser.add_argument("--silhouettes", action="store_true", help="outline each person")
+    parser.add_argument("--mask-crops", action="store_true", help="hide background in crops")
+    parser.add_argument("--run-id", type=int, help="score this run instead of the newest")
+    parser.add_argument("--reference-run", type=int, help="run the labels were written for")
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     parser.add_argument("--sample-fps", type=float, default=5.0)
     parser.add_argument("--detector", choices=("accurate", "fast"), default="accurate")
